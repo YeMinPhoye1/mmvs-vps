@@ -102,8 +102,10 @@ _MM_HELP = (
 
 
 def _mm_tracks(query,n):
-    from match_music import rank
-    return rank(_search_youtube_sync(query,max(16,2*n)),query,"youtube")[:n]
+    from match_music import rank, search_text
+    query=search_text(query)
+    if not query: return []
+    return rank(_search_youtube_sync(query,max(20,2*n)),query,"youtube")[:n]
 
 
 def _mm_store_favorites(uid,items):
@@ -421,5 +423,53 @@ def build(source):
     sub('                cand_urls = [it["url"] for it in yt_matches[:3] if it.get("url")]','                cand_urls = [top_url] if top_url else []')
     sub('                for cm_cand in yt_matches[:2]:','                for cm_cand in yt_matches[:1]:')
     block('async def handle_get_lyrics_by_url(', '                if not lyric_vid_url and title:', '                if lyric_vid_url:', '')
+    # Inline articles accept a thumbnail. Telegram controls the icon for cached audio.
+    sub('    app.router.add_post("/api/library",shared_library.endpoint)', '''    app.router.add_post("/api/library",shared_library.endpoint)
+    import inline_search
+    app.router.add_get(inline_search.ICON_PATH, inline_search.icon)''')
+    block('async def handle_inline_query(', '    results = []', '    # Case A:', '''    import inline_search
+    results = []
+    if not query:
+        results.append(inline_search.hint(WEBAPP_URL,bot_uname))
+        signature=bot_signature()
+        with cache_lock:
+            results.extend(inline_search.recent(media_cache,bot_uname,signature))
+        try:
+            await inline_query.answer(results,cache_time=5,is_personal=True)
+        except Exception as exc:
+            print("[Inline hint]",type(exc).__name__)
+        return
+
+''')
+    block('async def handle_inline_query(', '    # Case B:', '_mm_live = {}', '''    # Name results always have a cover and never depend on sequential cache lookups.
+    failed=False
+    try:
+        async with asyncio.timeout(8.5):
+            async with extract_semaphore:
+                items=await asyncio.to_thread(_mm_tracks,query,8)
+    except Exception as exc:
+        print("[Inline search]",type(exc).__name__)
+        failed=True
+        items=[]
+
+    seen=set()
+    for item in items:
+        url=item.get("url") or ""
+        if not is_youtube_url(url): continue
+        vid=extract_youtube_id(url)
+        if not vid or vid in seen: continue
+        seen.add(vid)
+        with cache_lock:
+            cached=inline_search.has_audio(media_cache,vid)
+        result=inline_search.card(vid,item,bot_uname,bot_signature(),cached)
+        if result is not None: results.append(result)
+    if not results: results.append(inline_search.hint(WEBAPP_URL,bot_uname,query,failed))
+    try:
+        await inline_query.answer(results,cache_time=0 if failed else 10,is_personal=True)
+    except Exception as exc:
+        print("[Inline reply]",type(exc).__name__)
+
+
+''')
     compile(src,'bot_vps.py','exec')
     return src

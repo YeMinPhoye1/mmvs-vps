@@ -2094,6 +2094,7 @@
     }
 
     .pl-thumb {
+      display: grid; place-items: center; color: var(--text-3);
       width: 46px;
       height: 34px;
       border-radius: 8px;
@@ -5768,7 +5769,7 @@
           navigator.mediaSession.metadata = new MediaMetadata({
             title: item.title || "MM Video Saver",
             artist: item.channel || item.author || "mmvideosaver.online",
-            artwork: item.thumb ? [{ src: item.thumb, sizes: "512x512", type: "image/jpeg" }] : [],
+            artwork: displayCover(item) ? [{ src: displayCover(item), sizes: "512x512", type: "image/jpeg" }] : [],
           });
           navigator.mediaSession.setActionHandler("play", () => {
             if (state.ytPlayer) { try { state.ytPlayer.playVideo(); } catch (_) {} }
@@ -6145,7 +6146,7 @@
             }
             if (data.thumb && !item.thumb) {
               item.thumb = data.thumb;
-              $("miniPlayerThumb").innerHTML = `<img src="${escHtml(data.thumb)}" alt="" />`;
+              renderCover($("miniPlayerThumb"),item);
             }
             updateMediaSession(item);
 
@@ -6660,9 +6661,7 @@
         applyAdaptiveGlowForItem(item);
         updateFxAvailabilityUi();
         $("miniPlayerSub").textContent = mode === "video" ? "Video ဖွင့်နေပါတယ်..." : "Audio ဖွင့်နေပါတယ်...";
-        $("miniPlayerThumb").innerHTML = item.thumb
-          ? `<img src="${escHtml(item.thumb)}" alt="" />`
-          : `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`;
+        renderCover($("miniPlayerThumb"),item);
         $("mpPlayPauseBtn").classList.remove("hidden");
         $("mpPlayPauseBtn").innerHTML = '<span class="spinner" style="width:13px;height:13px;border-width:2px;border-color:rgba(0,0,0,0.25);border-top-color:currentColor;"></span>';
         $("mpSeekRow").classList.add("hidden");
@@ -6691,7 +6690,7 @@
           state.streamItem=item;
           state.playingPreviewUrl=item._playKey;
           $("miniPlayerTitle").textContent=item.title || "YouTube";
-          if (item.thumb) $("miniPlayerThumb").innerHTML='<img src="'+escHtml(item.thumb)+'" alt="">';
+          renderCover($("miniPlayerThumb"),item);
           if (original.sourceKind==="confirmed" && sourceLocation(original)) loadFavorites();
           updateFxAvailabilityUi();
         }
@@ -6802,6 +6801,56 @@
           }
           return /^[A-Za-z0-9_-]{11}$/.test(id || "") ? id : "";
         } catch (_) { return ""; }
+      }
+
+      // Derive artwork for old Telegram rows without changing the saved source
+      // or adding generated data to a Library sync/revision.
+      function originalCover(t) {
+        for (const field of ["thumb","thumbnail","thumbnail_url"]) {
+          const value = String(t?.[field] || "").trim();
+          if (!value || value.length > 2048) continue;
+          try {
+            const u = new URL(value);
+            if (!/^https?:$/.test(u.protocol) || u.username || u.password) continue;
+            if (u.protocol==="http:" && /(^|\.)(ytimg\.com|img\.youtube\.com)$/i.test(u.hostname)) u.protocol="https:";
+            return u.href;
+          } catch (_) {}
+        }
+        return "";
+      }
+      function coverVideoId(t) {
+        return extractYoutubeId(t?.url) || (!t?.url ? extractYoutubeId(t?.webPayload) : "");
+      }
+      function displayCover(t) {
+        const id = coverVideoId(t);
+        return originalCover(t) || (id ? "https://i.ytimg.com/vi/"+id+"/hqdefault.jpg" : "");
+      }
+      function renderCover(box,t) {
+        const id=coverVideoId(t), primary=displayCover(t);
+        const choices=new Set();
+        if (primary) choices.add(primary);
+        if (id) {
+          const base="https://i.ytimg.com/vi/"+id+"/";
+          choices.add(base+"hqdefault.jpg");
+          choices.add(base+"mqdefault.jpg");
+          choices.add(getCoverLoadUrl(base+"hqdefault.jpg"));
+        }
+        const img=new Image();
+        img.alt="";
+        img.referrerPolicy="no-referrer";
+        img.decoding="async";
+        if (box.id!=="miniPlayerThumb") img.loading="lazy";
+        const urls=choices.values();
+        const advance=()=>{
+          if (img.parentNode!==box) return;
+          const candidate=urls.next();
+          if (!candidate.done) {img.src=candidate.value;return;}
+          img.onerror=null;
+          box.innerHTML='<svg width="19" height="19" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>';
+        };
+        img.onerror=advance;
+        box.replaceChildren(img);
+        advance();
       }
 
       // ---- Web Mode Telegram Handoff Sheet ----
@@ -7539,9 +7588,7 @@
           const isThisTrack = !!(trackKey && state.playingPreviewUrl === trackKey);
           const isPlayingThis = isThisTrack && isTrackActuallyPlaying();
           el.innerHTML = `
-            <div class="track-thumb">
-              ${it.thumb ? `<img src="${escHtml(it.thumb)}" alt="" loading="lazy" />` : `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`}
-            </div>
+            <div class="track-thumb"></div>
             <div class="track-info">
               <div class="track-title">${escHtml(it.title)}</div>
               <div class="track-meta">${(it.official || /\bofficial\b/i.test(it.title || "") || / - Topic$|VEVO$/i.test(it.channel || "")) ? '<span class="official-tag">Official</span>' : ""}${escHtml(metaParts || "Music")}</div>
@@ -7551,6 +7598,7 @@
               <button class="chip-btn quick-dl dl-action-btn" type="button" title="${isWebMode ? "Download in Telegram" : "Download M4A"}">${isWebMode ? "TG" : "M4A"}</button>
             </div>
           `;
+          renderCover(el.querySelector(".track-thumb"),it);
           if (hasPreview) {
             const playBtn = el.querySelector(".preview-play-btn");
             if (isThisTrack) state.playingBtnEl = playBtn;
@@ -8153,9 +8201,7 @@
           const isThisTrack = !!(trackKey && state.playingPreviewUrl === trackKey);
           const isPlayingThis = isThisTrack && isTrackActuallyPlaying();
           el.innerHTML = `
-            <div class="track-thumb">
-              ${it.thumb ? `<img src="${escHtml(it.thumb)}" alt="" loading="lazy" />` : `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`}
-            </div>
+            <div class="track-thumb"></div>
             <div class="track-info">
               <div class="track-title">${escHtml(it.title)}</div>
               <div class="track-meta">${escHtml(it.channel ? (it.channel + (it.duration ? " · " + it.duration : "")) : (it.duration || (peer.account ? "Telegram Library" : isWebMode ? "Saved in Browser" : "Saved Track")))}</div>
@@ -8171,6 +8217,7 @@
               </button>
             </div>
           `;
+          renderCover(el.querySelector(".track-thumb"),it);
           if (hasPreview) {
             const pBtn = el.querySelector(".fav-play");
             if (isThisTrack) state.playingBtnEl = pBtn;
@@ -8256,9 +8303,12 @@
               isItunes: !!meta.isItunes,
             });
             if (!writeWebFavs(favs)) return false;
-          } else if (meta.previewUrl && !existing.previewUrl) {
-            existing.previewUrl = meta.previewUrl;
-            existing.isItunes = !!meta.isItunes;
+          } else if ((meta.previewUrl && !existing.previewUrl) || (originalCover({thumb}) && !originalCover(existing))) {
+            if (!originalCover(existing)) existing.thumb=originalCover({thumb});
+            if (meta.previewUrl && !existing.previewUrl) {
+              existing.previewUrl = meta.previewUrl;
+              existing.isItunes = !!meta.isItunes;
+            }
             if (meta.channel && !existing.channel) existing.channel = meta.channel;
             if (!writeWebFavs(favs)) return false;
           }
@@ -9505,15 +9555,14 @@
             <div class="pl-check">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
             </div>
-            <div class="pl-thumb">
-              ${it.thumb ? `<img src="${escHtml(it.thumb)}" alt="" loading="lazy" />` : ""}
-            </div>
+            <div class="pl-thumb"></div>
             <div class="track-info">
               <div class="track-title" style="font-size:12.5px;">${escHtml(it.title)}</div>
               <div class="track-meta" style="font-size:11px;">${escHtml([it.channel, it.duration].filter(Boolean).join(" · ") || "YouTube")}</div>
             </div>
             <button class="preview-play-btn pl-play" type="button" title="Play" style="width:28px;height:28px;">${PLAY_ICON_SVG}</button>
           `;
+          renderCover(row.querySelector(".pl-thumb"),it);
           row.querySelector(".pl-play").addEventListener("click", (e) => {
             e.stopPropagation();
             startQueuePlayback(data.items, idx, row.querySelector(".pl-play"));
@@ -9946,12 +9995,13 @@
           row.className = "pl-item";
           row.style.cursor = "default";
           row.innerHTML = `
-            <div class="pl-thumb">${it.thumb ? `<img src="${escHtml(it.thumb)}" alt="" loading="lazy" />` : ""}</div>
+            <div class="pl-thumb"></div>
             <div class="track-info">
               <div class="track-title" style="font-size:12.5px;">${escHtml(it.title)}</div>
               <div class="track-meta" style="font-size:11px;">${escHtml([it.channel, it.duration].filter(Boolean).join(" · ") || "Track")}</div>
             </div>
           `;
+          renderCover(row.querySelector(".pl-thumb"),it);
           listEl.appendChild(row);
         });
         $("sharedImportSheet").classList.add("open");
@@ -10236,45 +10286,73 @@
       // FEATURE PACK 1, 2 & OWNER DASHBOARD
       // ================================================================
 
-      // Keep the provider's ordering only within the same name-match tier.
+      // Use the same name precedence for the Mini App, Web and metadata fallback.
       function rankMusic(items,query,mode) {
         if (!Array.isArray(items)) return [];
         if (mode==="lyrics") return items;
-        const q=textKey(query);
-        if (!q) return [];
-        const artist=s=>textKey(String(s||"").trim().replace(/(?:\s*[-–—]?\s*(?:\btopic|\bofficial(?: artist channel)?|vevo))+$/i,""));
-        const clean=s=>textKey(String(s||"").replace(/\s*[\[(|•-]*\s*\b(?:official(?: music video| mv| audio| video| visualizer| lyric video)?|music video|lyric video|audio|lyrics|mv)\b\s*[\])]*\s*$/i,""));
+        const my=/[\u1000-\u109f\uaa60-\uaa7f\ua9e0-\ua9ff]/;
+        const key=v=>textKey(String(v||"").replace(/[\u200b-\u200f\u2060\ufeff]/g,"")
+          .replace(/([a-z0-9])(?=[\u1000-\u109f])|([\u1000-\u109f])(?=[a-z0-9])/gi,"$& "))
+          .replace(/([\u1000-\u109f]) (?=[\u1000-\u109f])/g,"$1");
+        const artist=s=>key(String(s||"").trim().replace(/(?:\s*[-–—]?\s*(?:\btopic|\bofficial(?: artist channel)?|vevo))+$/i,""));
+        const clean=s=>key(String(s||"").replace(/\s*[\[(【|•-]*\s*\b(?:official(?: music video| mv| audio| video| visualizer| lyrics? video| lyrics?)?|music video|lyrics? video|audio|lyrics|mv)\b\s*[\])】]*\s*$/i,""))||key(s);
+        let q=key(query);
+        if(!q)return [];
+        const variants=new Set("cover remix mashup karaoke reaction instrumental tutorial interview shorts slowed nightcore sped reverb parody teaser".split(" "));
         const phrase=s=>(" "+s+" ").includes(" "+q+" ");
-        const all=s=>q.split(" ").every(t=>s.split(" ").includes(t));
-        const burmese=s=>/[\u1000-\u109f]/.test(q)&&s.replaceAll(" ","").includes(q.replaceAll(" ",""));
+        const all=s=>q.split(" ").every(t=>s.split(" ").includes(t)||(t.length>=3&&my.test(t)&&s.includes(t)));
+        const burmese=s=>q.length>=3&&my.test(q)&&s.includes(q);
         function tier(it) {
           const t=String(it.title||""), c=artist(it.channel||it.artist);
-          const parts=t.split(/\s+[-–—|:]\s+|[–—|]/), names=[c];
-          const last=parts[parts.length-1];
+          const parts=t.replace(/([\u1000-\u109f])-/g,"$1 -").split(/\s+[-:]\s*|[-:]\s+|[–—|•]|-(?=[\u1000-\u109f])/);
+          const names=[c], last=parts[parts.length-1];
           if (parts.length>1) names.push(artist(parts[0]),...parts[0].split(/\s+(?:feat\.?|ft\.?|featuring|x|&)\s+|,\s*/i).map(artist));
           if (mode==="artist") {
-            if (c===q) return 6;
-            if (names.includes(q)||(parts.length>1&&clean(last)===q)) return 5;
-            if (names.some(phrase)) return 3;
-            if (names.some(all)) return 2;
+            if(c===q)return 6;
+            if(names.includes(q)||(parts.length>1&&clean(last)===q))return 5;
+            if(names.some(phrase))return 3;
+            if(names.some(all))return 2;
             return names.some(burmese)?1:0;
           }
-          const whole=textKey(t), titles=[clean(t),whole];
-          if (parts.length>1) {
+          if(c===q)return 8;
+          const whole=key(t), trimmed=clean(t), titles=[trimmed,whole];
+          if(parts.length>1){
             titles.push(clean(parts.slice(1).join(" ")));
-            if (artist(last)===c) titles.push(clean(parts[0]));
+            if(artist(clean(last))===c||(names[1]!==c&&my.test(parts[0])))titles.push(clean(parts[0]));
+            if(q===key(clean(last)+" "+clean(parts[0])))return 9;
           }
-          if (titles.includes(q)) return 6;
-          if (c===q || names.includes(q)) return 4;
-          if (parts.length>1 && artist(parts[0])===c && phrase(c) && !phrase(titles[2])) return 0;
-          if (titles.some(phrase)) return 5;
-          if (all(whole)) return 4;
-          if (c===q || all(whole+" "+c)) return 3;
-          return burmese(whole)?2:0;
+          if(titles.includes(q)||(c&&(q===key(c+" "+trimmed)||q===key(trimmed+" "+c))))return 9;
+          if(names.includes(q))return 6;
+          if(parts.length>1&&names[1]===c&&phrase(c)&&!phrase(titles[2]))return 0;
+          if(titles.some(phrase))return 7;
+          if(all(whole)||all(whole+" "+c))return 5;
+          return burmese(whole)?4:0;
         }
         const rows=items.filter(Boolean).map(it=>({it,k:tier(it)}));
-        const min=mode==="artist" && rows.some(r=>r.k>=5)?5:1;
-        return rows.filter(r=>r.k>=min).sort((a,b)=>b.k-a.k).map(r=>r.it);
+        if(mode!=="artist"&&my.test(q)&&!rows.some(r=>r.k)){
+          const shorter=q.replace(/ပါ(?:တယ်|လို့|တဲ့)$/,"ပါ");
+          if(shorter!==q&&shorter.length>=5){
+            q=shorter;
+            for(const row of rows)row.k=tier(row.it);
+          }
+        }
+        const min=mode==="artist"&&rows.some(r=>r.k>=5)?5:
+          mode!=="artist"&&my.test(q)&&rows.some(r=>r.k===9)?7:1;
+        for(const row of rows){
+          const {it,k}=row, words=key(it.title).split(" ");
+          const variant=words.some(w=>variants.has(w)&&!q.split(" ").includes(w));
+          row.variant=variant;
+          const official=it.official||words.includes("official")||/ - Topic$|VEVO$/i.test(it.channel||"");
+          row.score=k*10+(mode==="artist"?0:(official&&k!==6&&k!==8?1:0)-(variant?23:0));
+        }
+        const seen=new Set();
+        const exactOriginal=min===7&&rows.some(r=>r.k===9&&!r.variant);
+        return rows.filter(r=>r.k>=min&&(!exactOriginal||!r.variant)).sort((a,b)=>b.score-a.score).filter(({it})=>{
+          const id=extractYoutubeId(it.url)||it.url;
+          if(!id)return true;
+          if(seen.has(id))return false;
+          seen.add(id);return true;
+        }).map(r=>r.it);
       }
 
       function rankOfficialSearchItems(items, query, mode) {
@@ -10547,7 +10625,7 @@
         _beat.targetHue = _beat.hue;
         setAdaptiveGlowRgb(pal[0], pal[1]);
         startBeatGlowLoop();
-        const thumb = item.thumb || "";
+        const thumb = displayCover(item);
         if (!thumb) return;
         const img = await loadCoverImageForCanvas(thumb);
         if (seq !== _glowSeq || !img) return;
@@ -10906,9 +10984,6 @@
         }
       }
 
-      $("miniPlayerThumb").addEventListener("error",e=>{
-        if(e.target.tagName==="IMG"&&e.target.parentNode===$("miniPlayerThumb")) $("miniPlayerThumb").textContent="♫";
-      },true);
       const lyricHasMy=v=>/[\u1000-\u109f\uaa60-\uaa7f\ua9e0-\ua9ff]/.test(v||"");
       function lyricIdentity(item) {
         if(!item)return "";
@@ -11194,8 +11269,8 @@
         $("cardArtist").value = cleaned.artist || "";
 
         const ticket=++studioVersion;
-        state.cardCoverUrl=track.thumb || "";
-        state.cardCoverOn=!!track.thumb;
+        state.cardCoverUrl=displayCover(track);
+        state.cardCoverOn=!!state.cardCoverUrl;
 
         const hasExplicit = typeof explicitLyrics === "string" && explicitLyrics.trim().length > 0;
         if (hasExplicit) {
@@ -12369,10 +12444,12 @@
         const copy=JSON.parse(JSON.stringify(current));
         const merge=(dst,items)=>{
           const key=x=>extractYoutubeId(x.url)||x.url;
-          const have=new Set(dst.map(key));
+          const have=new Map(dst.map(t=>[key(t),t]));
           for (const t of items) {
             if (!t || typeof t.url!=="string" || !/^https?:\/\/\S+$/i.test(t.url)) throw Error("လင့်ခ်မပါတဲ့ သီချင်းကို မူရင်း Library မှာ အရင်ပြင်ပါ။");
-            if (!have.has(key(t))) {dst.push(t);have.add(key(t));}
+            const existing=have.get(key(t));
+            if (!existing) {dst.push(t);have.set(key(t),t);}
+            else if (!originalCover(existing) && originalCover(t)) existing.thumb=originalCover(t);
           }
         };
         merge(copy.favorites,other.favorites);

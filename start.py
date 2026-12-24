@@ -38,6 +38,10 @@ def main():
         print('Private source copy for review: '+str(out))
         return
     import stream_api, match_music, shared_library
+    try:
+        import inline_search
+    except (OSError, ImportError, ValueError) as exc:
+        sys.exit("Check VPS/inline_search.py and VPS/mmvs-search.png. "+str(exc))
     stream_api.MMVS_APP_DIR=str(path.parent)
     if args.action=='check':
         print('Bot and website code OK. Bot was not started.')
