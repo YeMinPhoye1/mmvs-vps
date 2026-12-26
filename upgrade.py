@@ -6,6 +6,12 @@ _mm_live = {}
 _mm_notices = {}
 _mm_sweep = 0.0
 
+def _mm_delivery():
+    import delivery
+    if "_mm_queue" not in globals():
+        globals()["_mm_queue"]=delivery.Delivery(globals())
+    return globals()["_mm_queue"]
+
 
 def _mm_clean_jobs():
     global _mm_sweep
@@ -31,6 +37,9 @@ def _mm_position(key):
 
 
 def _mm_status(uid):
+    line=_mm_delivery().lines.get(uid)
+    if line:
+        return f"📥 လက်ရှိဖိုင်အပါအဝင် {len(line)} ခု ရှိပါတယ်။ တစ်ခုပြီးတာနဲ့ နောက်တစ်ခု ဆက်လုပ်ပေးမယ်။"
     key = _mm_find(uid)
     pos = _mm_position(key)
     if pos == 1:
@@ -100,6 +109,15 @@ _MM_HELP = (
     "/invite  ·  ဖိတ်မယ်      /top  ·  အဆင့်ကြည့်မယ်"
 )
 
+
+async def _mm_worker_script(request):
+    index=globals().get("MMVS_WEBSITE")
+    if index:
+        worker=os.path.join(os.path.dirname(index),"mmvs-sw.js")
+        if os.path.isfile(worker):
+            return web.FileResponse(worker,headers={"Content-Type":"application/javascript; charset=utf-8",
+                                                   "Cache-Control":"no-cache","Service-Worker-Allowed":"/"})
+    return web.Response(status=404,text="Worker unavailable")
 
 def _mm_tracks(query,n):
     from match_music import rank, search_text
@@ -423,10 +441,14 @@ def build(source):
     sub('                cand_urls = [it["url"] for it in yt_matches[:3] if it.get("url")]','                cand_urls = [top_url] if top_url else []')
     sub('                for cm_cand in yt_matches[:2]:','                for cm_cand in yt_matches[:1]:')
     block('async def handle_get_lyrics_by_url(', '                if not lyric_vid_url and title:', '                if lyric_vid_url:', '')
+    health='async def handle_health(request: web.Request) -> web.Response:\n    return web.json_response(\n        {'
+    if health in src:
+        sub(health,health+'\n            "build": "R7",')
     # Inline articles accept a thumbnail. Telegram controls the icon for cached audio.
     sub('    app.router.add_post("/api/library",shared_library.endpoint)', '''    app.router.add_post("/api/library",shared_library.endpoint)
     import inline_search
-    app.router.add_get(inline_search.ICON_PATH, inline_search.icon)''')
+    app.router.add_get(inline_search.ICON_PATH, inline_search.icon)
+    app.router.add_get("/mmvs-sw.js",_mm_worker_script)''')
     block('async def handle_inline_query(', '    results = []', '    # Case A:', '''    import inline_search
     results = []
     if not query:
@@ -471,5 +493,48 @@ def build(source):
 
 
 ''')
+    # Keep the original media worker, access checks and daily quotas. Only the
+    # queue can call the internal function after resolving the authenticated user.
+    marker='async def handle_api_download(request: web.Request) -> web.Response:'
+    pos=src.index('    raw_url = extract_first_url(',src.index(marker))
+    src=src[:pos]+'''    return _mm_delivery().submit(user,payload)
+
+
+async def _mm_run_download(user,payload):
+'''+src[pos:]
+    summary='''            "busy": _webapp_job_is_busy(user.id),
+            "job": _webapp_job_get(user.id),'''
+    if src.count(summary)!=2: raise ValueError("Incompatible download status handlers")
+    src=src.replace(summary,'            **_mm_delivery().status(user.id),')
+    sub('    app.router.add_get("/mmvs-sw.js",_mm_worker_script)', '''    app.router.add_get("/mmvs-sw.js",_mm_worker_script)
+    app.on_shutdown.append(_mm_delivery().close)''')
+    # Private bot buttons, deep links, linked browser and Mini App share the same FIFO.
+    # Groups keep their own chat destination and reply-to behavior.
+    anchor='        _, mode, quality, link_id = parts'
+    pos=src.index('        if mode == "photo":',src.index(anchor,src.index('    # Download Trigger')))
+    src=src[:pos]+'''        if call.message.chat.type=="private" and chat_id==user_id:
+            import json as _json
+            result=_mm_delivery().submit(call.from_user,dict(url=url,mode=mode,quality=quality,
+                title=user_link_titles.get(link_id,"")))
+            info=_json.loads(result.body)
+            if not info["ok"]:
+                await call.answer(info["error"],show_alert=True)
+            elif not info["added"]:
+                await call.answer("ဒီဖိုင် တန်းစီထားပြီးပါပြီ။")
+            else:
+                await call.answer(f"အလှည့် {info['position']} • ပြီးရင် ဒီမှာ ပို့ပေးမယ်။")
+            return
+
+'''+src[pos:]
+    pos=src.index('        link_id = store_user_link(url)',src.index('    if payload.startswith("ytm4a_"):'))
+    src=src[:pos]+'''        if chat_id==user.id:
+            import json as _json
+            info=_json.loads(_mm_delivery().submit(user,dict(url=url,mode="mp3",quality="m4a")).body)
+            if not info["ok"]: await bot.send_message(chat_id,info["error"])
+            elif info["position"]!=1: await bot.send_message(chat_id,"တန်းစီထားပြီးပါပြီ။")
+            return True
+'''+src[pos:]
+    sub('    if user_id not in OWNER_IDS and user_id in active_user_jobs:\n        return\n',
+        '    if user_id in active_user_jobs or user_id in _mm_delivery().lines:\n        return\n')
     compile(src,'bot_vps.py','exec')
     return src

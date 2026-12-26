@@ -161,6 +161,7 @@ _INSPECT_CACHE = _BoundedStore(250)
 _PLAYLIST_CACHE = _BoundedStore(48)
 _LYRICS_CACHE = _BoundedStore(160)
 _CLIP_FILES = {}
+_CLIP_TICKETS = {}
 _IP_RATE = defaultdict(list)
 _STREAM_SEM = asyncio.Semaphore(MAX_CONCURRENT_STREAMS)
 _CLIP_SEM = asyncio.Semaphore(MAX_CONCURRENT_CLIPS)
@@ -190,6 +191,10 @@ async def _close_http_session(app):
     if _HTTP_SESSION is not None and not _HTTP_SESSION.closed:
         await _HTTP_SESSION.close()
         _HTTP_SESSION = None
+    tasks=[item["task"] for item in _CLIP_TICKETS.values()]
+    for task in tasks: task.cancel()
+    await asyncio.gather(*tasks,return_exceptions=True)
+    _CLIP_TICKETS.clear()
     for k in list(_CLIP_FILES.keys()):
         entry = _CLIP_FILES.pop(k, None)
         if entry:
@@ -208,6 +213,9 @@ def _cleanup_expired(force=False):
     for store in (_STREAM_TOKENS, _EXTRACT_CACHE, _SEARCH_CACHE, _INSPECT_CACHE, _PLAYLIST_CACHE, _LYRICS_CACHE):
         for k in [k for k, v in store.items() if v["exp"] <= now]:
             store.pop(k, None)
+    for key,ticket in list(_CLIP_TICKETS.items()):
+        if ticket["exp"]<=now and ticket["task"].done():
+            _CLIP_TICKETS.pop(key,None)
     for k in [k for k, v in _CLIP_FILES.items() if v["exp"] <= now]:
         entry = _CLIP_FILES.pop(k, None)
         if entry:
@@ -1054,55 +1062,79 @@ async def _pipe_upstream(request: web.Request, up, fallback_ctype: str) -> web.S
 # 5) VISUAL CLIP TRIMMER (POST /api/public/clip -> GET /api/clip/{token})
 #    Trims exact Start..End audio (MP3) or video (MP4) using ffmpeg
 # ============================================================
+def clip_times(body, mode):
+    start=float(body.get("start",0))
+    end=float(body["end"] if "end" in body else 0)
+    limit=MAX_CLIP_VIDEO_SEC if mode=="video" else MAX_CLIP_AUDIO_SEC
+    if (mode not in ("audio","video") or not math.isfinite(start) or not math.isfinite(end)
+        or not 0<=start<10**8 or not 1<=end-start<=limit):
+        raise ValueError
+    return start,end
+
+
+def _clip_error(code,text):
+    return web.json_response({"ok":False,"error":text},status=code,headers={"Cache-Control":"no-store"})
+
+
+def _clip_input(body):
+    if not isinstance(body,dict): raise ValueError
+    url=str(body.get("url") or "").strip()
+    mode=str(body.get("mode") or "audio").lower()
+    if not re.fullmatch(r"https?://\S+",url,re.I) or len(url)>1500: raise ValueError
+    start,end=clip_times(body,mode)
+    return url,mode,start,end
+
+
 async def handle_public_clip(request: web.Request) -> web.Response:
-    deadline = asyncio.get_running_loop().time()+71
     _cleanup_expired()
-    if not _check_rate_limit(_get_client_ip(request)):
-        return web.json_response(
-            {"ok": False, "error": "ခဏစောင့်ပြီးမှ ထပ်ဖြတ်ပေးပါ (Rate limit)"},
-            status=429,
-            headers={"Cache-Control": "no-store"},
-        )
-
-    ffmpeg_bin = shutil.which("ffmpeg")
-    if not ffmpeg_bin:
-        return web.json_response(
-            {"ok": False, "error": "VPS မှာ ffmpeg မတွေ့ပါ"},
-            status=500,
-            headers={"Cache-Control": "no-store"},
-        )
-
+    if not _check_rate_limit(_get_client_ip(request)): return _busy_response()
     try:
-        body = await request.json()
-        if not isinstance(body,dict):
-            raise ValueError("Expected a JSON object")
-    except Exception:
-        return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        body=await request.json()
+        _clip_input(body)
+    except (TypeError,ValueError,OverflowError):
+        return _clip_error(400,"လင့်ခ်နဲ့ Clip ဖြတ်မယ့်အချိန် ပြန်စစ်ပါ။")
+    if body.get("background") is not True:
+        return await prepare_clip(body)
+    if len(_CLIP_TICKETS)>=100 or sum(not t["task"].done() for t in _CLIP_TICKETS.values())>=_CLIP_MAX_PENDING:
+        return _busy_response()
+    ticket=secrets.token_urlsafe(24)
+    _CLIP_TICKETS[ticket]={"exp":time.time()+CLIP_TTL_SEC,"task":asyncio.create_task(prepare_clip(body))}
+    return web.json_response({"ok":True,"ticket":ticket,"pending":True},status=202,headers={"Cache-Control":"no-store"})
 
-    url = str(body.get("url") or "").strip()
-    mode = "video" if str(body.get("mode") or "audio").lower() == "video" else "audio"
+
+async def handle_clip_status(request):
+    _cleanup_expired()
     try:
-        start = float(body.get("start") or 0)
-        end = float(body.get("end") or 0)
-    except (TypeError, ValueError, OverflowError):
-        return web.json_response({"ok": False, "error": "အချိန်တန်ဖိုး မမှန်ပါ"}, status=400)
+        token=(await request.json()).get("ticket")
+        if not isinstance(token,str) or len(token)!=32: raise ValueError
+    except (AttributeError,TypeError,ValueError):
+        return _clip_error(400,"Clip နံပါတ် မမှန်ပါ။")
+    ticket=_CLIP_TICKETS.get(token)
+    if not ticket or ticket["exp"]<=time.time():
+        return _clip_error(404,"Clip သက်တမ်းကုန်သွားပါပြီ။ ပြန်ဖြတ်ပေးပါ။")
+    task=ticket["task"]
+    if not task.done():
+        return web.json_response({"ok":True,"pending":True},status=202,headers={"Cache-Control":"no-store"})
+    # Repeated status reads must not reuse a previously prepared aiohttp Response.
+    result=task.result()
+    return web.json_response(json.loads(result.body),status=result.status,headers={"Cache-Control":"no-store"})
 
-    if not re.match(r"^https?://\S+$", url, re.I) or len(url) > 1500:
-        return web.json_response({"ok": False, "error": "Invalid URL"}, status=400)
 
-    if not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < 10**8:
-        return web.json_response({"ok":False, "error":"Invalid time"},status=400)
-    clip_dur = end - start
-    if clip_dur < 1.0:
-        return web.json_response({"ok": False, "error": "အနည်းဆုံး ၁ စက္ကန့် ရွေးပေးပါ"}, status=400)
+async def prepare_clip(body,private=False):
+    try:
+        async with asyncio.timeout(145):
+            return await _render_clip(body,private)
+    except asyncio.TimeoutError:
+        return _clip_error(504,"Clip ဖြတ်ချိန် ကြာနေပါတယ်။ အချိန်တိုတိုနဲ့ ပြန်စမ်းပါ။")
+    except Exception as exc:
+        print("[Clip]",type(exc).__name__)
+        return _clip_error(502,"Clip ဖြတ်မရသေးပါ။ လင့်ခ်နဲ့ အချိန်ကို စစ်ပေးပါ။")
 
-    max_allowed = MAX_CLIP_VIDEO_SEC if mode == "video" else MAX_CLIP_AUDIO_SEC
-    if clip_dur > max_allowed:
-        return web.json_response(
-            {"ok": False, "error": f"{mode.upper()} Clip ကို အများဆုံး {max_allowed} စက္ကန့်အထိပဲ ဖြတ်နိုင်ပါတယ်"},
-            status=400,
-        )
 
+async def _render_clip(body,private):
+    ffmpeg_bin=shutil.which("ffmpeg")
+    if not ffmpeg_bin: return _clip_error(503,"ဆာဗာမှာ FFmpeg လိုနေပါတယ်။")
+    url,mode,start,end=_clip_input(body)
     cache_key = (url, mode)
     now = time.time()
     cached = _EXTRACT_CACHE.get(cache_key)
@@ -1118,31 +1150,34 @@ async def handle_public_clip(request: web.Request) -> web.Response:
             return _busy_response()
         except Exception as exc:
             return web.json_response(
-                {"ok": False, "error": "Clip source unavailable"},
+                {"ok": False, "error": "မူရင်းဖိုင်ကို ဖွင့်မရသေးပါ။ လင့်ခ် ပြန်စစ်ပါ။"},
                 status=502,
                 headers={"Cache-Control": "no-store"},
             )
 
     global _CLIP_PENDING
-    if _CLIP_PENDING >= _CLIP_MAX_PENDING:
-        return _busy_response()
-    _CLIP_PENDING += 1
+    if _CLIP_PENDING>=_CLIP_MAX_PENDING: return _busy_response()
+    _CLIP_PENDING+=1
     try:
-        # Reserve a slot before creating a file. Queueing counts towards the browser deadline.
-        async with asyncio.timeout_at(deadline):
-            async with _CLIP_SEM:
-                if len(_CLIP_FILES) >= 80 or shutil.disk_usage(tempfile.gettempdir()).free < 512 * 1024**2:
-                    return _busy_response()
-                return await _finish_clip(ffmpeg_bin, mode, start, end, extracted, body)
-    except asyncio.TimeoutError:
-        return web.json_response({"ok":False,"error":"Clip ဖြတ်ချိန် ကြာနေပါတယ်။ အချိန်တိုတိုနဲ့ ပြန်စမ်းပါ။"},status=504)
-    except Exception:
-        return web.json_response({"ok":False,"error":"Clip ဖြတ်မရသေးပါ။ ပြန်စမ်းပေးပါ။"},status=502)
+        async with _CLIP_SEM:
+            if len(_CLIP_FILES)>=80 or shutil.disk_usage(tempfile.gettempdir()).free<512*1024**2:
+                return _busy_response()
+            duration=float(extracted.get("duration") or 0)
+            if duration>0 and start>=duration:
+                return _clip_error(400,"စမယ့်အချိန်က ဖိုင်ကြာချိန်ထက် ကျော်နေပါတယ်။")
+            try:
+                return await _finish_clip(ffmpeg_bin,mode,start,end,extracted,body,private=private)
+            except RuntimeError:
+                # Only a cached stream may need renewal. Never resubmit a chat upload.
+                if extracted is not cached: raise
+                _EXTRACT_CACHE.pop(cache_key,None)
+                fresh=await _LOOKUPS.run(("media",url,mode),_extract_stream_sync,(url,mode),18.0)
+                return await _finish_clip(ffmpeg_bin,mode,start,end,fresh,body,private=private)
     finally:
         _CLIP_PENDING -= 1
 
 
-async def _finish_clip(ffmpeg_bin, mode, start, end, extracted, body):
+async def _finish_clip(ffmpeg_bin, mode, start, end, extracted, body, private=False):
     clip_dur = end - start
     ext = "mp4" if mode == "video" else "mp3"
     ctype = "video/mp4" if mode == "video" else "audio/mpeg"
@@ -1163,6 +1198,7 @@ async def _finish_clip(ffmpeg_bin, mode, start, end, extracted, body):
             ffmpeg_bin,
             "-y",
             "-loglevel", "error",
+            "-rw_timeout", "15000000",
             "-reconnect", "1",
             "-reconnect_streamed", "1",
             "-reconnect_delay_max", "2",
@@ -1192,9 +1228,14 @@ async def _finish_clip(ffmpeg_bin, mode, start, end, extracted, body):
                 out_path,
             ])
 
+        # Stream copy can include frames before a non-keyframe start and overrun
+        # the requested interval. Decode from the preceding keyframe for such cuts.
+        if mode=="video" and start>0:
+            idx=cmd.index("-c:v")
+            cmd[idx:idx+2]=["-c:v","libx264","-pix_fmt","yuv420p","-preset","veryfast","-crf","26","-threads","1"]
         result = await _run_clip_command(cmd)
         if result or not os.path.isfile(out_path) or os.path.getsize(out_path)<1024:
-            if mode == "video":
+            if mode == "video" and start==0:
                 idx = cmd.index("-c:v")
                 cmd[idx:idx+2] = ["-c:v","libx264","-preset","veryfast","-crf","26","-threads","1"]
                 result = await _run_clip_command(cmd)
@@ -1214,6 +1255,8 @@ async def _finish_clip(ffmpeg_bin, mode, start, end, extracted, body):
             "exp": time.time() + CLIP_TTL_SEC,
         }
 
+        if private:
+            return entry
         response = web.json_response(
             {
                 "ok": True,
@@ -3406,6 +3449,7 @@ def register_stream_routes(app: web.Application):
         ("POST", "/api/public/inspect", handle_public_inspect),
         ("POST", "/api/public/playlist", handle_public_playlist),
         ("POST", "/api/public/clip", handle_public_clip),
+        ("POST", "/api/public/clip-status", handle_clip_status),
         ("GET", "/api/clip/{token}", handle_clip_download),
         ("POST", "/api/public/lyrics-sync", handle_public_lyrics_sync),
         ("GET", "/api/public/cover-proxy", handle_public_cover_proxy),

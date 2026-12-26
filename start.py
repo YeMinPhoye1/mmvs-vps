@@ -13,6 +13,12 @@ from upgrade import build
 BASE_HASH = '06ba7ca6ec225cc9f2c7cfadadf8ec1057bc87ef12355c3ca5efcd211b7c46af'
 
 
+def website_file():
+    # Support the flat GitHub tree and the older split Website/VPS package.
+    here=Path(__file__).resolve().parent
+    return next((p for p in (here/'index.html',here.parent/'Website'/'index.html') if p.is_file()),None)
+
+
 def main():
     parser = argparse.ArgumentParser(description='Use the original Bot working directory.')
     parser.add_argument('action',choices=['check','run','export'])
@@ -37,14 +43,23 @@ def main():
             fp.write(source)
         print('Private source copy for review: '+str(out))
         return
-    import stream_api, match_music, shared_library
+    import stream_api, match_music, shared_library, delivery
+    if not hasattr(stream_api,"prepare_clip") or not hasattr(delivery,"Delivery"):
+        sys.exit("Missing R7 files. Update stream_api.py and delivery.py together.")
     try:
         import inline_search
     except (OSError, ImportError, ValueError) as exc:
         sys.exit("Check VPS/inline_search.py and VPS/mmvs-search.png. "+str(exc))
     stream_api.MMVS_APP_DIR=str(path.parent)
     if args.action=='check':
-        print('Bot and website code OK. Bot was not started.')
+        home=website_file()
+        if home:
+            print("Website:", home)
+            if not home.with_name('mmvs-sw.js').is_file():
+                print("Startup fallback unavailable: copy mmvs-sw.js next to index.html.")
+        else:
+            print("No packaged index.html found. Check your separate website deployment.")
+        print('Bot code OK. Bot was not started.')
         missing = [n for n in ('ffmpeg','ffprobe') if not shutil.which(n)]
         missing += [n for n in ('aiohttp','aiogram','yt_dlp') if not importlib.util.find_spec(n)]
         if missing:
@@ -55,11 +70,11 @@ def main():
     main_mod=types.ModuleType('__main__')
     sys.modules['__main__']=main_mod
     main_mod.__file__=str(path)
-    home=Path(__file__).resolve().parents[1]/'Website'/'index.html'
-    if home.is_file():
+    home=website_file()
+    if home:
         main_mod.MMVS_WEBSITE=str(home)
     sys.argv=[str(path)]
-    print('MM Video Saver - VPS edition',flush=True)
+    print('MM Video Saver - VPS R7',flush=True)
     exec(code,main_mod.__dict__)
 
 

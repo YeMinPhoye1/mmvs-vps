@@ -70,6 +70,8 @@ def tracks(items,limit):
         for field,maxlen in [("channel",120),("duration",20),("sourceKind",24)]:
             if t.get(field): row[field]=str(t[field])[:maxlen]
         for field in ("thumb","originalUrl","previewUrl"):
+            if field=="thumb" and t.get("derivedCover") and key.startswith("yt:") and t.get(field)=="https://i.ytimg.com/vi/"+key[3:]+"/hqdefault.jpg":
+                continue
             v=clean_url(t.get(field))
             if v: row[field]=v
         if t.get("isItunes") is True: row.update(isItunes=True,webPayload=str(t.get("webPayload") or u)[:400])
@@ -88,6 +90,31 @@ def clean_data(raw):
         used.add(fid)
         folders.append(dict(id=fid,name=str(f.get("name") or "Playlist")[:40],items=tracks(f.get("items"),MAX_TRACKS)))
     return dict(favorites=tracks(raw.get("favorites"),MAX_ITEMS),folders=folders)
+
+def response_covers(data):
+    """Decorate copies only. A read never edits SQLite, the mirror or the user's source."""
+    def cover(row):
+        if not isinstance(row,dict) or clean_url(row.get("thumb")): return row
+        alt=clean_url(row.get("thumbnail") or row.get("thumbnail_url"))
+        if alt: return dict(row,thumb=alt)
+        u=clean_url(row.get("url") or row.get("webPayload"))
+        if not u: return row
+        p=urlsplit(u)
+        host=(p.hostname or "").removeprefix("www.")
+        path=p.path.rstrip("/")
+        v=""
+        if host=="youtu.be": v=path.lstrip("/")
+        elif host in ("youtube.com","m.youtube.com","music.youtube.com","youtube-nocookie.com"):
+            if path=="/watch":
+                values=parse_qs(p.query.replace("&amp;","&"),keep_blank_values=True).get("v",[])
+                if len(values)==1: v=values[0]
+            else:
+                match=re.fullmatch(r"/(?:live|shorts|embed|v)/([A-Za-z0-9_-]{11})",path)
+                if match: v=match[1]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}",v): return row
+        return dict(row,thumb=f"https://i.ytimg.com/vi/{v}/hqdefault.jpg",derivedCover=True)
+    return dict(data,favorites=[cover(t) for t in data["favorites"]],
+                folders=[dict(f,items=[cover(t) for t in f["items"]]) for f in data["folders"]])
 
 def blank():
     return dict(favorites=[],folders=[dict(id="fld_chill",name="Chill",items=[]),dict(id="fld_sad",name="Sad",items=[])])
@@ -236,7 +263,7 @@ class Store:
 
     async def handle(self,request):
         def reply(status=200,**body):
-            return web.json_response(body,status=status,headers={"Cache-Control":"private, no-store","Vary":"Cookie"})
+            return web.json_response(dict(body,build="R7"),status=status,headers={"Cache-Control":"private, no-store","Vary":"Cookie"})
         def error(status,reason):
             return reply(status,ok=False,error=reason)
         env=self.env
@@ -292,6 +319,22 @@ class Store:
             if not ident: return reply(200 if op=="read" else 401,ok=op=="read",linked=False,error="Telegram ပြန်ချိတ်ပါ။")
             uid,name,handle=ident["uid"],ident["name"],ident["handle"]
             if env["is_user_banned"](uid): return error(403,"အသုံးပြုခွင့်မရှိပါ။")
+            if op in ("download","status"):
+                # The cookie selects the recipient. A stale tab cannot send to a new login.
+                if b.get("account")!=str(uid):
+                    return error(409,"Telegram အကောင့် ပြောင်းသွားပါတယ်။ Refresh နှိပ်ပါ။")
+                delivery=env["_mm_delivery"]()
+                if op=="status": return reply(ok=True,**delivery.status(uid))
+                from stream_api import _check_rate_limit
+                if not _check_rate_limit("delivery:"+str(uid)):
+                    return error(429,"ခဏစောင့်ပြီး ပြန်နှိပ်ပါ။")
+                user=env["_WebAppUserProxy"](dict(id=uid,first_name=name,username=(handle or "").lstrip("@")))
+                if not await env["is_user_allowed"](user):
+                    return error(403,"Bot ရဲ့ Channel ကို ဝင်ထားကြောင်း စစ်ပါ။")
+                def valid():
+                    current=self.identity(sid)
+                    return bool(current and current["uid"]==uid)
+                return delivery.submit(user,b,valid)
             # Older sessions did not keep a separate display name. Fetch the profile once.
             if handle is None and env.get("bot") and uid not in self.checked_names:
                 self.checked_names.add(uid)
@@ -312,7 +355,8 @@ class Store:
             with env["users_lock"]: env["user_favorites"][uid]=saved["favorites"]
             if data["favorites"]!=saved["favorites"]: self.backup(uid,saved["favorites"])
             rev,data=rev+1,saved
-        resp=reply(ok=True,linked=True,account=str(uid),name=name,handle=handle or "",rev=rev,data=data)
+        resp=reply(ok=True,linked=True,account=str(uid),name=name,handle=handle or "",rev=rev,data=response_covers(data),
+                   **(env["_mm_delivery"]().status(uid) if "_mm_delivery" in env and op!="save" else {}))
         if new: resp.set_cookie(COOKIE,new,httponly=True,secure=True,samesite="Lax",max_age=LIFETIME,path="/")
         return resp
 
@@ -339,7 +383,7 @@ async def offer(chat,user,ref,bot):
         [InlineKeyboardButton(text="မချိတ်တော့ဘူး",callback_data="mm_no:"+ref)]])
     await bot.send_message(chat,"ဒီ Browser နဲ့ Telegram Library ချိတ်မလား။\n\n"+mark+
         "\n\nကိုယ်တိုင် mmvideosaver.online မှာ ချိတ်ထားပြီး ဒီပုံနှစ်ခုလုံး တူမှ အတည်ပြုပါ။ "
-        "ချိတ်ထားတဲ့စက်က သီချင်းစာရင်းနဲ့ Folder တွေကို ကြည့်ပြီး ပြင်နိုင်မယ်။ "
+        "ချိတ်ထားတဲ့စက်က သီချင်းစာရင်းနဲ့ Folder တွေကို ပြင်နိုင်ပြီး ဒီ Chat ထဲ ဖိုင်ဒေါင်းခိုင်းနိုင်မယ်။ "
         "တခြားသူပို့တဲ့ လင့်ခ်ဆိုရင် မချိတ်ပါနဲ့။",reply_markup=keyboard)
 
 async def answer_link(call):
